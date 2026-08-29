@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server'
+import { hashSessionToken } from './sessionToken'
 import { createServiceClient } from './supabaseServer'
 
 const supabase = createServiceClient()
@@ -25,14 +26,17 @@ export async function getSessionUserId(request: NextRequest): Promise<SessionUse
     return { ok: false, status: 401, error: 'Unauthorized' }
   }
 
+  const sessionTokenHash = hashSessionToken(sessionToken)
+
   // One round trip for what used to be two sequential queries (session
   // lookup, then owner status): the account status rides the session
   // select via the FK embed, halving the auth tax every authenticated
-  // API call pays.
+  // API call pays. The cookie is hashed before lookup so a database
+  // dump cannot mint a working cribble_session cookie.
   const { data, error: sessionError } = await supabase
     .from('user_sessions')
     .select('user_id, users!user_sessions_user_id_fkey(status)')
-    .eq('session_token', sessionToken)
+    .eq('session_token', sessionTokenHash)
     .gt('expires_at', new Date().toISOString())
     .maybeSingle()
 
@@ -65,7 +69,7 @@ export async function getSessionUserId(request: NextRequest): Promise<SessionUse
     const { error: deleteError } = await supabase
       .from('user_sessions')
       .delete()
-      .eq('session_token', sessionToken)
+      .eq('session_token', sessionTokenHash)
     if (deleteError) {
       console.error('[SessionAuth] Failed to invalidate banned session:', deleteError.message)
     }

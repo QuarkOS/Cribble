@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { hashSessionToken } from '@/lib/sessionToken'
 import { createServiceClient } from '@/lib/supabaseServer'
 
 const supabase = createServiceClient()
@@ -13,7 +14,7 @@ export async function POST(request: NextRequest) {
       await supabase
         .from('user_sessions')
         .delete()
-        .eq('session_token', sessionToken)
+        .eq('session_token', hashSessionToken(sessionToken))
     }
     
     // Clear the session cookie

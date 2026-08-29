@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { findUserForProviderLogin } from '@/lib/authAccount'
+import { namespacedProviderId } from '@/lib/authProvider'
 import { createServiceClient } from '@/lib/supabaseServer'
-import crypto from 'crypto'
 import { resolveAppUrl, resolveGithubRedirectUri } from '@/lib/appUrl'
 import { isAllowlistedAdmin } from '@/lib/adminAuth'
 import { checkRateLimit, rateLimitConfigs } from '@/lib/rateLimit'
+import {
+  generateSessionToken,
+  hashSessionToken,
+  timingSafeStringEqual
+} from '@/lib/sessionToken'
 import { runTeamIdentityTripwire } from '@/lib/teamTripwire'
 import {
   logSignupInviteRedemption,
@@ -42,7 +48,7 @@ export async function GET(request: NextRequest) {
     }
 
     const storedState = request.cookies.get('github_oauth_state')?.value
-    if (!storedState || storedState !== state) {
+    if (!storedState || !state || !timingSafeStringEqual(storedState, state)) {
       return NextResponse.redirect(`${appUrl}/login?error=github_invalid_state`)
     }
 
@@ -91,15 +97,14 @@ export async function GET(request: NextRequest) {
     const displayName = ghUser.name || username
     const avatar = ghUser.avatar_url || ''
 
-    // Reuse existing twitter_* columns to avoid schema changes
-    const { data: existingUser } = await supabase
-      .from('users')
-      .select('*')
-      .eq('twitter_id', providerId)
-      .single()
+    const existing = await findUserForProviderLogin(supabase, 'github', providerId)
+    if (!existing.ok) {
+      return NextResponse.redirect(`${appUrl}/login?error=github_user_lookup_failed`)
+    }
 
     let user
-    if (existingUser) {
+    if (existing.user) {
+      const existingUser = existing.user
       // Banned accounts stop at the door: no profile refresh, no session.
       // (Their live sessions were already destroyed when the ban landed.)
       if (existingUser.status === 'banned') {
@@ -122,7 +127,7 @@ export async function GET(request: NextRequest) {
           // ADMIN_USERNAMES regain the flag on every login.
           ...(isAllowlistedAdmin(username) ? { is_admin: true } : {})
         })
-        .eq('twitter_id', providerId)
+        .eq('id', existingUser.id)
         .select()
         .single()
       if (updateError) {
@@ -136,7 +141,7 @@ export async function GET(request: NextRequest) {
       // APPROVED team and any of them genuinely changed, its approval
       // drops back to pending and staff are alerted. Never throws; a
       // tripwire failure must not break login.
-      await runTeamIdentityTripwire(supabase, existingUser, {
+      await runTeamIdentityTripwire(supabase, existingUser as Parameters<typeof runTeamIdentityTripwire>[1], {
         username,
         name: displayName,
         avatar
@@ -157,7 +162,7 @@ export async function GET(request: NextRequest) {
       const { data: created, error: insertError } = await supabase
         .from('users')
         .insert({
-          twitter_id: providerId,
+          twitter_id: namespacedProviderId('github', providerId),
           twitter_access_token: '',
           twitter_username: username,
           twitter_name: displayName,
@@ -180,13 +185,14 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // Create session
-    const sessionToken = crypto.randomUUID()
+    // Create session. The cookie carries the plaintext; only the hash
+    // is persisted, matching device tokens and agent keys.
+    const sessionToken = generateSessionToken()
     const { error: sessionError } = await supabase
       .from('user_sessions')
       .insert({
         user_id: user.id,
-        session_token: sessionToken,
+        session_token: hashSessionToken(sessionToken),
         expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
         created_at: new Date().toISOString()
       })

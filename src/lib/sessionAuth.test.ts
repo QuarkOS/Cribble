@@ -32,6 +32,7 @@ vi.mock('./supabaseServer', () => ({
   })
 }))
 
+import { hashSessionToken } from './sessionToken'
 import { getSessionUserId } from './sessionAuth'
 
 function requestWithCookie(token?: string): NextRequest {
@@ -116,7 +117,7 @@ describe('getSessionUserId', () => {
     const result = await getSessionUserId(requestWithCookie('valid-token'))
 
     expect(result).toEqual({ ok: false, status: 401, error: 'Account banned' })
-    expect(deleteEq).toHaveBeenCalledWith('session_token', 'valid-token')
+    expect(deleteEq).toHaveBeenCalledWith('session_token', hashSessionToken('valid-token'))
   })
 
   it('returns 401 when a session points at a missing user', async () => {
