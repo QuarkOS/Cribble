@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse, after } from 'next/server'
 import { createServiceClient } from '@/lib/supabaseServer'
 import { z } from 'zod'
-import { checkRateLimit, createRateLimitResponse, rateLimitConfigs } from '@/lib/rateLimit'
+import { checkDistributedRateLimit, checkRateLimit, createRateLimitResponse, rateLimitConfigs } from '@/lib/rateLimit'
 import { getSessionUserId } from '@/lib/sessionAuth'
 import { resolveTrackedAiDomain } from '@/lib/aiDomains'
 import { evaluateAchievements } from '@/lib/achievementsServer'
@@ -482,6 +482,26 @@ export async function POST(request: NextRequest) {
     }
     const { deviceUuid, userId: claimedUserId, events, timezone } = parsed.data
     const batchId = parsed.data.batchId
+
+    // Per-device distributed cap so serverless instance fan-out cannot
+    // multiply the in-memory IP prefilter above. Keyed on the UUID the
+    // client already had to present, not on a spoofable address.
+    const deviceRateLimit = await checkDistributedRateLimit(
+      request,
+      rateLimitConfigs.ingestion,
+      `ingest:${deviceUuid}`
+    )
+    if (!deviceRateLimit.success) {
+      const headers = createRateLimitResponse(deviceRateLimit)
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Rate limit exceeded. Please try again later.',
+          retryAfter: deviceRateLimit.retryAfter
+        },
+        { status: 429, headers }
+      )
+    }
 
     // Look up the current device binding. maybeSingle() only reports an
     // error for real query failures (no-row is data:null, error:null), so

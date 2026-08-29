@@ -33,9 +33,15 @@ export function isAnalyticsDbConfigured(): boolean {
 }
 
 export function requestIp(request: NextRequest): string {
-  const forwarded = request.headers.get('x-forwarded-for')
-  const realIp = request.headers.get('x-real-ip')
-  return forwarded?.split(',')[0]?.trim() || realIp?.trim() || 'unknown'
+  // Prefer headers Vercel (and most trusted proxies) set themselves.
+  // x-forwarded-for is last: the left-most hop is client-controlled on
+  // many setups and was letting a spoofed address mint a fresh bucket.
+  const vercel = request.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim()
+  if (vercel) return vercel
+  const realIp = request.headers.get('x-real-ip')?.trim()
+  if (realIp) return realIp
+  const forwarded = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
+  return forwarded || 'unknown'
 }
 
 export function isLikelyBot(userAgent: string): boolean {

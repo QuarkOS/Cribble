@@ -60,6 +60,8 @@ describe('middleware security headers', () => {
     expect(response.status).toBe(200)
     expect(response.headers.get('access-control-allow-origin')).toBe('https://cribble.dev')
     expect(response.headers.get('access-control-allow-methods')).toContain('OPTIONS')
+    expect(response.headers.get('access-control-allow-headers')).toContain('X-Cribble-Device-Token')
+    expect(response.headers.get('access-control-allow-headers')).not.toContain('x-cron-secret')
     expect(response.headers.get('x-content-type-options')).toBe('nosniff')
   })
 

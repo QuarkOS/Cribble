@@ -176,6 +176,12 @@ vi.mock('@/lib/rateLimit', () => ({
     remaining: 99,
     resetTime: Date.now() + 60_000
   }),
+  checkDistributedRateLimit: async () => ({
+    success: true,
+    limit: 100,
+    remaining: 99,
+    resetTime: Date.now() + 60_000
+  }),
   createRateLimitResponse: () => new Headers()
 }))
 

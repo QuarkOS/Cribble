@@ -1,10 +1,43 @@
 import { describe, expect, it } from 'vitest'
+import { NextRequest } from 'next/server'
 import {
   isLikelyBot,
   isTrackingDeclined,
   readVisitorPulse,
+  requestIp,
   visitorHash
 } from './siteVisits'
+
+describe('requestIp', () => {
+  it('prefers the Vercel-owned address over a spoofed x-forwarded-for hop', () => {
+    const request = new NextRequest('https://cribble.dev/api/analytics/hit', {
+      headers: {
+        'x-forwarded-for': '1.1.1.1, 8.8.8.8',
+        'x-real-ip': '9.9.9.9',
+        'x-vercel-forwarded-for': '203.0.113.4'
+      }
+    })
+    expect(requestIp(request)).toBe('203.0.113.4')
+  })
+
+  it('falls back to x-real-ip then the first forwarded hop', () => {
+    expect(
+      requestIp(
+        new NextRequest('https://cribble.dev/', {
+          headers: { 'x-real-ip': '9.9.9.9', 'x-forwarded-for': '1.1.1.1' }
+        })
+      )
+    ).toBe('9.9.9.9')
+    expect(
+      requestIp(
+        new NextRequest('https://cribble.dev/', {
+          headers: { 'x-forwarded-for': '1.1.1.1, 8.8.8.8' }
+        })
+      )
+    ).toBe('1.1.1.1')
+    expect(requestIp(new NextRequest('https://cribble.dev/'))).toBe('unknown')
+  })
+})
 
 describe('visitorHash', () => {
   it('returns a 64-char hex digest that changes with ip, ua, or salt', () => {

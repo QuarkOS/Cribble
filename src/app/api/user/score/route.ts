@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabaseServer'
 import { scoreFromEvents, fetchAllUserEvents } from '@/lib/scoring'
+import { getSessionUserId } from '@/lib/sessionAuth'
 
 // Legacy score endpoint. Kept for compatibility, but now computes through
 // the shared scoring library (it previously used a dead formula — 50/visit,
@@ -9,21 +10,6 @@ import { scoreFromEvents, fetchAllUserEvents } from '@/lib/scoring'
 
 const supabase = createServiceClient()
 
-// Helper to validate session and return userId
-async function getAuthenticatedUserId(request: NextRequest): Promise<number | null> {
-  const sessionToken = request.cookies.get('cribble_session')?.value
-  if (!sessionToken) return null
-
-  const { data: session } = await supabase
-    .from('user_sessions')
-    .select('user_id')
-    .eq('session_token', sessionToken)
-    .gt('expires_at', new Date().toISOString())
-    .single()
-
-  return session?.user_id ?? null
-}
-
 async function computeScore(userId: number): Promise<number> {
   const { events } = await fetchAllUserEvents(supabase, userId)
   return scoreFromEvents(events || [])
@@ -31,20 +17,20 @@ async function computeScore(userId: number): Promise<number> {
 
 export async function POST(request: NextRequest) {
   try {
-    const authenticatedUserId = await getAuthenticatedUserId(request)
-    if (!authenticatedUserId) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    const session = await getSessionUserId(request)
+    if (!session.ok) {
+      return NextResponse.json({ error: session.error }, { status: session.status })
     }
 
     const { userId } = await request.json()
     if (!userId) return NextResponse.json({ error: 'Missing userId' }, { status: 400 })
 
     // Users can only query their own score
-    if (userId !== authenticatedUserId) {
+    if (userId !== session.userId) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
 
-    const score = await computeScore(authenticatedUserId)
+    const score = await computeScore(session.userId)
     return NextResponse.json({ success: true, score })
   } catch {
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })
@@ -53,9 +39,9 @@ export async function POST(request: NextRequest) {
 
 export async function GET(request: NextRequest) {
   try {
-    const authenticatedUserId = await getAuthenticatedUserId(request)
-    if (!authenticatedUserId) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    const session = await getSessionUserId(request)
+    if (!session.ok) {
+      return NextResponse.json({ error: session.error }, { status: session.status })
     }
 
     const userId = request.nextUrl.searchParams.get('userId')
@@ -64,11 +50,11 @@ export async function GET(request: NextRequest) {
     if (isNaN(idNum)) return NextResponse.json({ error: 'Invalid userId' }, { status: 400 })
 
     // Users can only query their own score
-    if (idNum !== authenticatedUserId) {
+    if (idNum !== session.userId) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
     }
 
-    const score = await computeScore(authenticatedUserId)
+    const score = await computeScore(session.userId)
     return NextResponse.json({ success: true, score })
   } catch {
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 })

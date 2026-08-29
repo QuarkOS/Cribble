@@ -1,35 +1,38 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { z } from 'zod'
+import {
+  generateDeviceSyncToken,
+  hashDeviceSyncToken
+} from '@/lib/deviceToken'
+import { checkRateLimit, createRateLimitResponse, rateLimitConfigs } from '@/lib/rateLimit'
+import { getSessionUserId } from '@/lib/sessionAuth'
 import { createServiceClient } from '@/lib/supabaseServer'
 
 const supabase = createServiceClient()
 
-async function getSessionUserId(request: NextRequest): Promise<number | null> {
-  const sessionToken = request.cookies.get('cribble_session')?.value
-  if (!sessionToken) return null
+const deviceUuidSchema = z.string().uuid()
 
-  const { data: session } = await supabase
-    .from('user_sessions')
-    .select('user_id')
-    .eq('session_token', sessionToken)
-    .gt('expires_at', new Date().toISOString())
-    .single()
-
-  return session?.user_id ?? null
+function parseDeviceUuid(value: unknown): string | null {
+  const parsed = deviceUuidSchema.safeParse(value)
+  return parsed.success ? parsed.data : null
 }
 
-// GET - Return user's devices
+// GET - Return this session's devices. Explicit columns so a leaked
+// select('*') can never ship sync_token_hash (or any other secret) to
+// the dashboard.
 export async function GET(request: NextRequest) {
   try {
-    const userId = await getSessionUserId(request)
-    if (!userId) {
-      return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 })
+    const session = await getSessionUserId(request)
+    if (!session.ok) {
+      return NextResponse.json({ success: false, error: session.error }, { status: session.status })
     }
 
-    // Get all devices for this user
     const { data: devices, error } = await supabase
       .from('user_devices')
-      .select('*')
-      .eq('user_id', userId)
+      .select(
+        'id, device_uuid, device_name, browser_info, is_active, last_sync_at, created_at, deactivated_at'
+      )
+      .eq('user_id', session.userId)
       .order('last_sync_at', { ascending: false })
 
     if (error) {
@@ -40,8 +43,7 @@ export async function GET(request: NextRequest) {
       }, { status: 500 })
     }
 
-    // Format devices for dashboard
-    const formattedDevices = (devices || []).map(device => ({
+    const formattedDevices = (devices || []).map((device) => ({
       id: device.id,
       deviceUuid: device.device_uuid,
       deviceName: device.device_name,
@@ -56,7 +58,6 @@ export async function GET(request: NextRequest) {
       success: true,
       devices: formattedDevices
     })
-
   } catch (error) {
     console.error('[Extension Devices] GET error:', error)
     return NextResponse.json({
@@ -66,15 +67,32 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// POST - Register new device (alternative to sync route)
+// POST - Register / re-bind a device. Same contract as the session
+// path on POST /api/extension/sync: the register_user_device RPC owns
+// transfer semantics, and a fresh sync token is issued exactly once.
 export async function POST(request: NextRequest) {
   try {
-    const userId = await getSessionUserId(request)
-    if (!userId) {
-      return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 })
+    const rateLimitResult = checkRateLimit(request, rateLimitConfigs.api)
+    if (!rateLimitResult.success) {
+      return NextResponse.json(
+        { success: false, error: 'Rate limit exceeded. Please try again later.' },
+        { status: 429, headers: createRateLimitResponse(rateLimitResult) }
+      )
     }
 
-    const { deviceUuid, deviceInfo } = await request.json()
+    const session = await getSessionUserId(request)
+    if (!session.ok) {
+      return NextResponse.json({ success: false, error: session.error }, { status: session.status })
+    }
+
+    const body = await request.json().catch(() => null)
+    const deviceUuid = parseDeviceUuid(
+      body && typeof body === 'object' ? (body as { deviceUuid?: unknown }).deviceUuid : null
+    )
+    const deviceInfo =
+      body && typeof body === 'object'
+        ? (body as { deviceInfo?: { deviceName?: unknown } }).deviceInfo
+        : undefined
 
     if (!deviceUuid) {
       return NextResponse.json({
@@ -83,62 +101,63 @@ export async function POST(request: NextRequest) {
       }, { status: 400 })
     }
 
-    // Check if device already exists
-    const { data: existingDevice } = await supabase
-      .from('user_devices')
-      .select('user_id')
-      .eq('device_uuid', deviceUuid)
-      .single()
+    const deviceName =
+      typeof deviceInfo?.deviceName === 'string' && deviceInfo.deviceName.trim()
+        ? deviceInfo.deviceName.trim().slice(0, 120)
+        : 'Unknown Device'
 
-    if (existingDevice) {
-      // Only allow updating a device that belongs to this user
-      if (existingDevice.user_id !== userId) {
-        return NextResponse.json({ success: false, error: 'Forbidden' }, { status: 403 })
+    const { error: rpcError } = await supabase.rpc('register_user_device', {
+      p_user_id: session.userId,
+      p_device_uuid: deviceUuid,
+      p_device_name: deviceName,
+      p_browser_info: deviceInfo ?? {},
+      p_last_sync_at: new Date().toISOString()
+    })
+
+    if (rpcError) {
+      if (rpcError.code === '23514' || (rpcError.message || '').includes('already linked to another active account')) {
+        return NextResponse.json({
+          success: false,
+          error: 'This device is still linked to another account. Relink is temporarily unavailable.',
+          code: 'DEVICE_TRANSFER_BLOCKED'
+        }, { status: 409 })
       }
-      const { error } = await supabase
-        .from('user_devices')
-        .update({
-          device_name: deviceInfo?.deviceName || 'Unknown Device',
-          browser_info: deviceInfo,
-          is_active: true,
-          last_sync_at: new Date().toISOString(),
-          deactivated_at: null
-        })
-        .eq('device_uuid', deviceUuid)
-
-      if (error) throw error
-      console.log(`[Extension Devices] Updated existing device ${deviceUuid}`)
-    } else {
-      // Create new device under the authenticated user
-      const { error } = await supabase
-        .from('user_devices')
-        .insert({
-          user_id: userId,
-          device_uuid: deviceUuid,
-          device_name: deviceInfo?.deviceName || 'Unknown Device',
-          browser_info: deviceInfo,
-          is_active: true,
-          last_sync_at: new Date().toISOString()
-        })
-
-      if (error) throw error
-      console.log(`[Extension Devices] Created new device ${deviceUuid}`)
+      console.error('[Extension Devices] Device registration RPC failed:', rpcError)
+      return NextResponse.json({
+        success: false,
+        error: 'Device registration failed',
+        code: 'REGISTRATION_FAILED'
+      }, { status: 500 })
     }
 
-    // Update user's active device
+    const issuedSyncToken = generateDeviceSyncToken()
+    const { error: tokenError } = await supabase
+      .from('user_devices')
+      .update({ sync_token_hash: hashDeviceSyncToken(issuedSyncToken) })
+      .eq('device_uuid', deviceUuid)
+
+    if (tokenError) {
+      console.error('[Extension Devices] Failed to store sync token hash:', tokenError)
+      return NextResponse.json({
+        success: false,
+        error: 'Device registration failed',
+        code: 'REGISTRATION_FAILED'
+      }, { status: 500 })
+    }
+
     await supabase
       .from('users')
       .update({
         active_device_uuid: deviceUuid,
         last_extension_sync: new Date().toISOString()
       })
-      .eq('id', userId)
+      .eq('id', session.userId)
 
     return NextResponse.json({
       success: true,
-      message: 'Device registered successfully'
+      message: 'Device registered successfully',
+      syncToken: issuedSyncToken
     })
-
   } catch (error) {
     console.error('[Extension Devices] POST error:', error)
     return NextResponse.json({
@@ -151,12 +170,16 @@ export async function POST(request: NextRequest) {
 // DELETE - Deactivate device or purge if requested
 export async function DELETE(request: NextRequest) {
   try {
-    const userId = await getSessionUserId(request)
-    if (!userId) {
-      return NextResponse.json({ success: false, error: 'Unauthorized' }, { status: 401 })
+    const session = await getSessionUserId(request)
+    if (!session.ok) {
+      return NextResponse.json({ success: false, error: session.error }, { status: session.status })
     }
 
-    const { deviceUuid, purge } = await request.json()
+    const body = await request.json().catch(() => null)
+    const deviceUuid = parseDeviceUuid(
+      body && typeof body === 'object' ? (body as { deviceUuid?: unknown }).deviceUuid : null
+    )
+    const purge = Boolean(body && typeof body === 'object' && (body as { purge?: unknown }).purge)
 
     if (!deviceUuid) {
       return NextResponse.json({
@@ -165,42 +188,37 @@ export async function DELETE(request: NextRequest) {
       }, { status: 400 })
     }
 
-    // Verify the device belongs to the authenticated user
     const { data: device } = await supabase
       .from('user_devices')
       .select('user_id')
       .eq('device_uuid', deviceUuid)
-      .single()
+      .maybeSingle()
 
     if (!device) {
       return NextResponse.json({ success: false, error: 'Device not found' }, { status: 404 })
     }
-    if (device.user_id !== userId) {
+    if (Number(device.user_id) !== session.userId) {
       return NextResponse.json({ success: false, error: 'Forbidden' }, { status: 403 })
     }
 
     if (purge) {
-      // Permanently delete the device record
       const { error } = await supabase
         .from('user_devices')
         .delete()
         .eq('device_uuid', deviceUuid)
       if (error) throw error
-      console.log(`[Extension Devices] Purged device ${deviceUuid}`)
       return NextResponse.json({ success: true, message: 'Device removed permanently' })
-    } else {
-      // Deactivate device
-      const { error } = await supabase
-        .from('user_devices')
-        .update({
-          is_active: false,
-          deactivated_at: new Date().toISOString()
-        })
-        .eq('device_uuid', deviceUuid)
-      if (error) throw error
-      console.log(`[Extension Devices] Deactivated device ${deviceUuid}`)
-      return NextResponse.json({ success: true, message: 'Device deactivated successfully' })
     }
+
+    const { error } = await supabase
+      .from('user_devices')
+      .update({
+        is_active: false,
+        deactivated_at: new Date().toISOString()
+      })
+      .eq('device_uuid', deviceUuid)
+    if (error) throw error
+    return NextResponse.json({ success: true, message: 'Device deactivated successfully' })
   } catch (error) {
     console.error('[Extension Devices] DELETE error:', error)
     return NextResponse.json({

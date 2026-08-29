@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabaseServer'
+import { requestIp } from '@/lib/siteVisits'
 
 // The service client bypasses RLS. Required here: migration 015 removed the
 // anon role's blanket read access to waitlist (emails/IPs were publicly
@@ -84,9 +85,7 @@ export async function POST(request: NextRequest) {
     }
 
     // Get IP address for rate limiting
-    const ip = request.headers.get('x-forwarded-for') || 
-               request.headers.get('x-real-ip') || 
-               'unknown'
+    const ip = requestIp(request)
 
     // Rate limiting check
     const now = Date.now()

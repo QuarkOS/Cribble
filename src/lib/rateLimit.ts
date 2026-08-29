@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { NextRequest } from 'next/server'
+import { requestIp } from '@/lib/siteVisits'
 import { createServiceClient } from '@/lib/supabaseServer'
 
 export interface RateLimitConfig {
@@ -40,12 +41,8 @@ setInterval(() => {
 
 export function getRateLimitKey(request: NextRequest, identifier?: string): string {
   if (identifier) return identifier
-  
-  // Try to get real IP address
-  const forwarded = request.headers.get('x-forwarded-for')
-  const realIp = request.headers.get('x-real-ip')
-  const ip = forwarded?.split(',')[0] || realIp || 'unknown'
-  
+
+  const ip = requestIp(request)
   return `${ip}:${request.nextUrl.pathname}`
 }
 

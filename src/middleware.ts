@@ -55,7 +55,10 @@ export function middleware(request: NextRequest) {
       : 'http://localhost:3000'
     response.headers.set('Access-Control-Allow-Origin', allowedOrigin)
     response.headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS')
-    response.headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-cron-secret')
+    response.headers.set(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Cribble-Device-Token, X-Extension-Device-UUID'
+    )
     response.headers.set('Access-Control-Max-Age', '86400')
   }
 
